@@ -4,8 +4,10 @@ Validator agent: evaluates other agents' outputs using objective text-analysis
 tools (section counts, quality metrics) and returns a JSON verdict indicating
 whether outputs should be accepted, retried, or force-approved.
 
-Exposes `validator_node_function` and helpers to run tool-calling chains and
-interpret the validator's JSON verdict safely.
+Refactor (hotspot #1): the parser is total, task names are checked against an
+allow-list, the retry/forced_ok decision is made in code (decide_status) rather
+than by the LLM, the router never returns an empty Send list, and node errors
+become a controlled failure state instead of an exception.
 """
 
 from utils.config import settings as config
@@ -14,82 +16,39 @@ from utils.utils import extract_content
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Send
 import json
-
-# Import tools assigned to the validator
 from tools.text_analysis import analyze_output_quality, count_sections
 
-# Tools the validator is allowed to use
 VALIDATOR_TOOLS = [analyze_output_quality, count_sections]
-
-# Map tool names to their callables for execution
 TOOL_MAP = {tool.name: tool for tool in VALIDATOR_TOOLS}
+
+# Lista blanca (ASVS 2.2.1): unicos nombres de nodo/tarea validos para Send
+VALID_TASKS = ("plannify", "explain", "summarize")
+VALID_STATUS = ("ok", "retry", "forced_ok")
 
 
 def create_validator_agent(llm):
-    """
-    Creates the validator chain.
-    The LLM is bound with text analysis tools so it can perform objective
-    quality checks on each agent's output before deciding whether to approve
-    or request a retry.
-    """
     validator_prompt = load_prompt(
         "prompts/validator_prompt.txt",
         ["messages", "detected_tasks", "plan", "explanation", "summary", "retry_counts"],
         config.file_encoding
     )
-
-    # bind_tools injects the tool schemas so the model can call
-    # analyze_output_quality and count_sections before producing its verdict
     llm_with_tools = llm.bind_tools(VALIDATOR_TOOLS)
-
-    # Raw chain without StrOutputParser — we need the AIMessage intact
-    # to inspect tool_calls before extracting the final JSON verdict
     validator_chain = validator_prompt | llm_with_tools
-
     return validator_chain
 
 
 def _run_tool_loop(chain, inputs: dict, max_iterations: int = 8) -> str:
-    """
-    Executes the validator chain and resolves any tool calls the LLM emits.
-
-    The validator may call analyze_output_quality and count_sections once
-    per output type (plan, explanation, summary), so max_iterations is set
-    higher than other agents to allow up to 3 outputs x 2 tools each.
-
-    Flow:
-      1. Invoke the chain → get an AIMessage
-      2. If the message contains tool_calls, execute each one and feed
-         the results back to the LLM as ToolMessages
-      3. Repeat until the LLM returns a plain text response (the JSON verdict)
-         or the iteration limit is reached
-
-    Parameters
-    ----------
-    chain          : the compiled validator chain (prompt | llm_with_tools)
-    inputs         : the dict with prompt variables
-    max_iterations : safety cap — set to 8 to allow multi-output validation
-    """
-
     conversation_messages = []
-
-    # First call — the LLM may answer directly or request tool calls
     response: AIMessage = chain.invoke(inputs)
     conversation_messages.append(response)
-
     for _ in range(max_iterations):
-
-        # No tool calls → LLM produced its final JSON verdict, we are done
         if not getattr(response, "tool_calls", None):
             break
-
-        # Execute every tool the LLM requested in this turn
         tool_results: list[ToolMessage] = []
         for tool_call in response.tool_calls:
             tool_name = tool_call["name"]
             tool_args  = tool_call["args"]
             tool_id    = tool_call["id"]
-
             if tool_name in TOOL_MAP:
                 try:
                     result = TOOL_MAP[tool_name].invoke(tool_args)
@@ -97,71 +56,57 @@ def _run_tool_loop(chain, inputs: dict, max_iterations: int = 8) -> str:
                     result = f"Tool '{tool_name}' failed: {str(e)}"
             else:
                 result = f"Tool '{tool_name}' is not available for the validator."
-
             tool_results.append(
                 ToolMessage(content=str(result), tool_call_id=tool_id)
             )
-
         conversation_messages.extend(tool_results)
-
-        # Feed tool results back to the LLM so it can continue its evaluation
-        # with the objective metrics already resolved
         response = chain.invoke({
             **inputs,
             "messages": list(inputs.get("messages", [])) + conversation_messages,
         })
         conversation_messages.append(response)
-
     return extract_content(response)
 
 
+def _fallback() -> dict:
+    return {"validation_status": "forced_ok", "validation_notes": {}, "failed_tasks": []}
+
+
 def _parse_validator_result(raw: str) -> dict:
-    """
-    Safely parses the JSON verdict output from the validator LLM.
-
-    The prompt instructs the model to return a JSON object with three keys:
-      - validation_status : "ok" | "retry" | "forced_ok"
-      - validation_notes  : dict  e.g. {"plannify": "...", "explain": "..."}
-      - failed_tasks      : list  e.g. ["plannify"]
-
-    If parsing fails, returns a safe "forced_ok" fallback so the graph
-    can always proceed to the finalizer rather than getting stuck.
-    """
+    """Parsea el veredicto del LLM. Total: nunca lanza y siempre devuelve
+    {status in VALID_STATUS, notes: dict, failed_tasks: list[str] en VALID_TASKS}."""
     try:
-        # Strip markdown code fences if the model included them
         clean = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         result = json.loads(clean)
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        return _fallback()
+    if not isinstance(result, dict) or result.get("validation_status") not in VALID_STATUS:
+        return _fallback()
+    notes = result.get("validation_notes")
+    failed = result.get("failed_tasks")
+    if not isinstance(notes, dict):
+        notes = {}
+    if not isinstance(failed, list):
+        failed = []
+    failed = list(dict.fromkeys(t for t in failed if isinstance(t, str) and t in VALID_TASKS))
+    return {"validation_status": result["validation_status"],
+            "validation_notes": notes, "failed_tasks": failed}
 
-        # Validate required keys are present
-        if "validation_status" not in result:
-            raise ValueError("Missing validation_status key")
 
-        # Ensure optional keys have safe defaults
-        result.setdefault("validation_notes", {})
-        result.setdefault("failed_tasks", [])
-
-        return result
-
-    except (json.JSONDecodeError, AttributeError, ValueError):
-        # Fallback: approve everything so the graph never gets stuck
-        return {
-            "validation_status": "forced_ok",
-            "validation_notes":  {},
-            "failed_tasks":      [],
-        }
+def decide_status(failed, detected, counts, max_retries):
+    """Decision en codigo (no en el LLM). counts ya incluye el intento actual.
+    Devuelve (status, tareas_a_reintentar)."""
+    failed = list(dict.fromkeys(t for t in failed if t in VALID_TASKS and t in detected))
+    if not failed:
+        return "ok", []
+    retryable = [t for t in failed if counts.get(t, 0) < max_retries]
+    return ("retry", retryable) if retryable else ("forced_ok", [])
 
 
 def validator_node_function(state: dict, llm) -> dict:
-    """
-    LangGraph node for the validator agent.
-
-    Builds the chain, runs the tool loop, parses the JSON verdict,
-    updates retry_counts for any failed tasks, and returns the validation
-    fields to be merged into AcademicState.
-    """
-    validator_chain = create_validator_agent(llm)
-
+    counts = dict(state.get("retry_counts", {}))
     try:
+        validator_chain = create_validator_agent(llm)
         raw_result = _run_tool_loop(
             chain=validator_chain,
             inputs={
@@ -173,47 +118,41 @@ def validator_node_function(state: dict, llm) -> dict:
                 "retry_counts":   state.get("retry_counts", {}),
             },
         )
-        validator_result = _parse_validator_result(raw_result)
+        parsed = _parse_validator_result(raw_result)
     except Exception as e:
-        raise RuntimeError(f"Validation error failed: {str(e)}") from e
-
-    # Increment retry counter for each task that failed this round
-    counts = dict(state.get("retry_counts", {}))
-    for t in validator_result.get("failed_tasks", []):
-        counts[t] = counts.get(t, 0) + 1
-
-    
-    
-    return {
-        "validation_status": validator_result["validation_status"],
-        "validation_notes":  validator_result["validation_notes"],
-        "failed_tasks":      validator_result["failed_tasks"],
-        "retry_counts":      counts,
-    }
+        # Estado de fallo controlado: el grafo sigue hacia el finalizador
+        return {"validation_status": "forced_ok",
+                "validation_notes": {"_error": type(e).__name__},
+                "failed_tasks": [], "retry_counts": counts}
+    detected = state.get("detected_tasks", [])
+    for t in parsed["failed_tasks"]:
+        if t in detected:
+            counts[t] = counts.get(t, 0) + 1
+    status, retryable = decide_status(parsed["failed_tasks"], detected, counts, config.max_retries)
+    return {"validation_status": status,
+            "validation_notes": parsed["validation_notes"],
+            "failed_tasks": retryable,
+            "retry_counts": counts}
 
 
 def route_tasks_validator(state):
-    """
-    After validation, decides where the graph goes next.
-
-    - "retry"               → fans out via Send to each failed task agent
-                              (only if that task hasn't exceeded max_retries)
-    - "ok" | "forced_ok"   → proceeds directly to the finalizer
-    """
+    """Nunca devuelve una lista vacia: o Send validos o 'finalizer'."""
     if state.get("validation_status") == "retry":
-        return [
-            Send(
-                f"{t}",
-                {
-                    "messages":          state.get("messages", []),
-                    "context":          state.get("context", ""),
-                    "sources":          state.get("sources", []),
-                    "validation_notes": state.get("validation_notes", {}).get(t, ""),
-                    "detected_tasks":   state["detected_tasks"],
-                },
-            )
-            for t in state["failed_tasks"]
-            if state.get("retry_counts", {}).get(t, 0) < config.max_retries
+        counts = state.get("retry_counts", {})
+        notes = state.get("validation_notes", {})
+        notes = notes if isinstance(notes, dict) else {}
+        detected = state.get("detected_tasks", [])
+        sends = [
+            Send(t, {
+                "messages":         state.get("messages", []),
+                "context":          state.get("context", ""),
+                "sources":          state.get("sources", []),
+                "validation_notes": notes.get(t, ""),
+                "detected_tasks":   detected,
+            })
+            for t in dict.fromkeys(x for x in state.get("failed_tasks", []) if isinstance(x, str))
+            if t in VALID_TASKS and t in detected and counts.get(t, 0) < config.max_retries
         ]
-    else:
-        return "finalizer"
+        if sends:
+            return sends
+    return "finalizer"
