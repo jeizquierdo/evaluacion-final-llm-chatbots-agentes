@@ -28,9 +28,12 @@ run_cr () {   # $1=config  $2=etiqueta
   echo "== Cosmic Ray [$TAG]: init"
   cosmic-ray init "$CFG" "$DB" 2>&1 | tee "$OUT/${TAG}_init.txt"
   echo "== Cosmic Ray [$TAG]: baseline (las pruebas deben pasar sin mutar)"
-  if ! cosmic-ray baseline "$CFG" 2>&1 | tee "$OUT/${TAG}_baseline.txt"; then :; fi
-  if grep -qiE "fail|error" "$OUT/${TAG}_baseline.txt"; then
-    echo "ERROR: el baseline falla; Cosmic Ray no puede medir. Revisa $OUT/${TAG}_baseline.txt"; git checkout -- agents/validator.py; return 1
+  cosmic-ray baseline "$CFG" > "$OUT/${TAG}_baseline.txt" 2>&1
+  local RC=$?
+  cat "$OUT/${TAG}_baseline.txt"
+  if [ $RC -ne 0 ]; then
+    echo "ERROR: el baseline falla (codigo $RC); Cosmic Ray no puede medir. Revisa $OUT/${TAG}_baseline.txt"
+    git checkout -- agents/validator.py; return 1
   fi
   echo "== Cosmic Ray [$TAG]: exec (puede tardar varios minutos; NO lo interrumpas)"
   cosmic-ray exec "$CFG" "$DB" 2>&1 | tee "$OUT/${TAG}_exec.txt"
@@ -41,6 +44,8 @@ run_cr () {   # $1=config  $2=etiqueta
   echo "--- resumen [$TAG]"; tail -n 6 "$OUT/${TAG}_report.txt"; cat "$OUT/${TAG}_rate.txt"
 }
 
+START=$(date +%s)
 run_cr cr_smoke.toml "10_cr_smoke"
+echo "Tiempo cr_smoke: $(( $(date +%s) - START )) s" | tee "$OUT/10_tiempo.txt"
 if [ "$ETAPA" = "despues" ]; then run_cr cr_full.toml "20_cr_full"; fi
 echo "Listo. Evidencia en $OUT/"
