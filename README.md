@@ -236,3 +236,95 @@ Explain what a transformer is and summarize the main concepts
 - [x] Functional **Streamlit** interface with live progress updates
 - [x] Structured code following the provided folder layout
 - [x] Code documentation — all modules, functions, and key logic blocks are commented
+
+---
+
+## Quick start (Windows / PowerShell)
+
+If you are running the project on Windows with PowerShell, this is the
+fastest reproducible setup:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+Copy-Item .env.example .env
+streamlit run app.py
+```
+
+If script execution is blocked, run PowerShell once as admin and execute:
+
+```powershell
+Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+```
+
+---
+
+## Runtime configuration notes
+
+- `GOOGLE_API_KEY` enables Gemini (`langchain-google-genai`).
+- Without `GOOGLE_API_KEY`, the app can still run with Ollama (`DEFAULT_MODEL`).
+- `TAVILY_API_KEY` is optional; when absent, web search falls back to
+      DuckDuckGo.
+- Local RAG only activates when supported files exist in `data/`.
+
+Recommended checks before running:
+
+```powershell
+python -m pip show langchain-core
+python -m pip show langgraph
+python -m pip show streamlit
+```
+
+---
+
+## Troubleshooting
+
+### 1) `ImportError: cannot import name 'add_messages'`
+
+Use the reducer import from `langgraph` (already used in this repo):
+
+- `from langgraph.graph.message import add_messages`
+
+If your environment still fails, ensure dependencies are aligned with
+`requirements.txt` and reinstall:
+
+```powershell
+pip install --upgrade --force-reinstall -r requirements.txt
+```
+
+### 2) `Import "langchain_core.output_parsers" could not be resolved`
+
+This usually indicates VS Code is pointing to a different interpreter than the
+one where packages were installed.
+
+Checklist:
+- Select the correct interpreter in VS Code (the `.venv` one).
+- Reinstall dependencies in that same interpreter.
+- Reload the VS Code window after installation.
+
+### 3) Streamlit app opens but model calls fail
+
+- Verify Ollama is running if using local model backend.
+- Verify `.env` values are loaded (API keys, model names, base URL).
+- Test with a simple greeting first to confirm graph execution.
+
+---
+
+## Development workflow
+
+1. Edit prompts in `prompts/*.txt` for behavior changes.
+2. Keep business logic in agents (`agents/*.py`) and tools (`tools/*.py`).
+3. Keep UI-only changes inside `app.py`.
+4. For new agent tasks:
+       - Add task prompt file
+       - Implement node in `agents/`
+       - Register node and routing in `agents/workflow.py`
+       - Update validator rules if needed
+
+---
+
+## License
+
+This repository includes a `LICENSE` file at the project root.

@@ -1,0 +1,8 @@
+[cosmic-ray]
+module-path = "agents/validator.py"
+timeout = 120.0
+excluded-modules = []
+test-command = "python -m pytest -x -q -p no:cacheprovider --hypothesis-profile=mutation tests/test_validator_smoke.py tests/test_validator_properties.py"
+
+[cosmic-ray.distributor]
+name = "local"
