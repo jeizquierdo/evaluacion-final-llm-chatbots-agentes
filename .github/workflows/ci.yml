@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Paso 1: dependencias + pruebas + análisis estático
+  # ---------------------------------------------------------------------------
+  test-and-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-cov hypothesis ruff bandit xenon radon
+
+      # Bloqueante: solo errores graves (sintaxis, nombres indefinidos).
+      - name: Lint (Ruff) - errores graves
+        run: ruff check agents tools utils app.py --select E9,F63,F7,F82
+
+      # Informativo: reporte completo de estilo sin romper el pipeline.
+      - name: Lint (Ruff) - reporte completo
+        run: ruff check agents tools utils app.py --exit-zero --statistics
+
+      # Puerta de complejidad: ningún bloque peor que rango C (Radon/Xenon).
+      - name: Complejidad ciclomática (Xenon)
+        run: xenon --max-absolute C agents tools utils app.py
+
+      - name: Pruebas (pytest + cobertura)
+        env:
+          # Los tests usan un LLM simulado; no se necesitan claves reales.
+          GOOGLE_API_KEY: ""
+          TAVILY_API_KEY: ""
+        run: |
+          pytest tests/ -v \
+            --cov=agents --cov=tools --cov=utils \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml
+
+      - name: Subir reporte de cobertura
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  # ---------------------------------------------------------------------------
+  # Paso 2: controles de seguridad (SAST, dependencias, SBOM)
+  # ---------------------------------------------------------------------------
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Instalar dependencias y herramientas
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pip-audit bandit cyclonedx-bom
+
+      # SAST: hallazgos de severidad media o alta.
+      - name: Análisis de seguridad del código (Bandit)
+        run: bandit -r agents tools utils app.py -ll -f txt -o bandit-report.txt
+        continue-on-error: true
+
+      # Escaneo de dependencias del entorno realmente instalado.
+      # continue-on-error en la primera iteración: cuando se triagen los
+      # hallazgos, quitar esta línea para que el pipeline falle ante CVEs.
+      - name: Escaneo de dependencias (pip-audit)
+        run: |
+          pip-audit --desc -f markdown -o pip-audit-report.md
+          cat pip-audit-report.md >> "$GITHUB_STEP_SUMMARY"
+        continue-on-error: true
+
+      # SBOM CycloneDX del entorno instalado (versiones exactas).
+      - name: Generar SBOM (CycloneDX)
+        run: cyclonedx-py environment --of JSON -o sbom.cdx.json
+
+      - name: Subir reportes de seguridad y SBOM
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: |
+            bandit-report.txt
+            pip-audit-report.md
+            sbom.cdx.json
