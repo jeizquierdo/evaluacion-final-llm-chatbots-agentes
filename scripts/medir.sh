@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Uso (desde la raiz del repo, en Git Bash):  bash scripts/medir.sh antes   |   bash scripts/medir.sh despues
+# Uso (desde la raiz del repo, en Git Bash):
+#   bash scripts/medir.sh antes
+#   bash scripts/medir.sh despues
+#   bash scripts/medir.sh despues_v2 solo_full     # solo repite la corrida completa (humo + propiedades)
 # Guarda toda la salida en evidence/<etapa>/ para citarla en el PDF.
 ETAPA="${1:?uso: bash scripts/medir.sh antes|despues}"
 OUT="evidence/$ETAPA"; mkdir -p "$OUT"
@@ -44,8 +47,15 @@ run_cr () {   # $1=config  $2=etiqueta
   echo "--- resumen [$TAG]"; tail -n 6 "$OUT/${TAG}_report.txt"; cat "$OUT/${TAG}_rate.txt"
 }
 
-START=$(date +%s)
-run_cr cr_smoke.toml "10_cr_smoke"
-echo "Tiempo cr_smoke: $(( $(date +%s) - START )) s" | tee "$OUT/10_tiempo.txt"
-if [ "$ETAPA" = "despues" ]; then run_cr cr_full.toml "20_cr_full"; fi
+if [ "$ETAPA" = "antes" ]; then
+  START=$(date +%s); run_cr cr_smoke.toml "10_cr_smoke"
+  echo "Tiempo cr_smoke: $(( $(date +%s) - START )) s" | tee "$OUT/10_tiempo.txt"
+else
+  if [ "${2:-}" != "solo_full" ]; then
+    START=$(date +%s); run_cr cr_smoke.toml "10_cr_smoke"
+    echo "Tiempo cr_smoke: $(( $(date +%s) - START )) s" | tee "$OUT/10_tiempo.txt"
+  fi
+  START=$(date +%s); run_cr cr_full.toml "20_cr_full"
+  echo "Tiempo cr_full: $(( $(date +%s) - START )) s" | tee "$OUT/20_tiempo.txt"
+fi
 echo "Listo. Evidencia en $OUT/"

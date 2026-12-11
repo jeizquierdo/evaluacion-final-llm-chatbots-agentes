@@ -1,7 +1,7 @@
 """Pruebas basadas en propiedades (Hypothesis) para agents/validator.py.
 Cada propiedad describe un invariante que debe cumplirse para CUALQUIER entrada generada."""
 import json
-from hypothesis import given, strategies as st
+from hypothesis import example, given, strategies as st
 from langchain_core.messages import AIMessage, ToolMessage
 from agents import validator as V
 from validator_helpers import TASKS, STATUSES, chain, max_retries, says, base_state
@@ -37,6 +37,7 @@ def _expected_retry(failed, detected, counts, mx):
 
 
 # ---------------------------------------------------------------- propiedades
+@example(raw='{"validation_status":"ok","failed_tasks":["banana","explain","Plannify"]}')
 @given(raw=raw_st)
 def test_p1_parser_total_y_bien_formado(raw):
     r = V._parse_validator_result(raw)
@@ -47,9 +48,13 @@ def test_p1_parser_total_y_bien_formado(raw):
     assert len(set(r["failed_tasks"])) == len(r["failed_tasks"])
 
 
-@given(status=st.sampled_from(["retry", "ok", "forced_ok"]), failed=failed_list,
-       counts=counts_st, detected=detected_st, mx=st.integers(1, 4))
+@example(status="zzz", failed=["explain"], counts={}, detected=["explain"], mx=1)
+@example(status="retry", failed=["explain"], counts={}, detected=["explain"], mx=1)
+@example(status="retry", failed=["explain"], counts={}, detected=["explain"], mx=0)
+@given(status=st.sampled_from(["retry", "ok", "forced_ok", "zzz", "RETRY", ""]), failed=failed_list,
+       counts=counts_st, detected=detected_st, mx=st.integers(0, 4))
 def test_p2_router_coincide_con_el_oraculo_y_nunca_devuelve_lista_vacia(status, failed, counts, detected, mx):
+    status = "".join(list(status))          # copia no internada: el router debe comparar por valor, no por identidad
     state = base_state(validation_status=status, failed_tasks=failed, retry_counts=counts, detected_tasks=detected)
     with max_retries(mx):
         out = V.route_tasks_validator(state)
@@ -119,17 +124,21 @@ def test_p6_el_ciclo_de_reintentos_siempre_llega_al_finalizador(plan, detected, 
     raise AssertionError("el bucle de reintentos no termina")
 
 
+@example(k=1, mx=None, names=["analyze_output_quality"] * 14, bad=[True] * 14, hist=["h"])
 @given(k=st.integers(0, 14), mx=st.one_of(st.none(), st.integers(1, 10)),
        names=st.lists(st.sampled_from(["analyze_output_quality", "count_sections", "inexistente"]), min_size=14, max_size=14),
+       bad=st.lists(st.booleans(), min_size=14, max_size=14),
        hist=st.lists(st.text(max_size=3), min_size=1, max_size=3))
-def test_p7_bucle_de_herramientas_acotado_y_con_contrato(k, mx, names, hist):
-    args_for = {"analyze_output_quality": {"output_text": "t", "output_type": "plan"},
-                "count_sections": {"output_text": "t"}, "inexistente": {}}
+def test_p7_bucle_de_herramientas_acotado_y_con_contrato(k, mx, names, bad, hist):
+    good_args = {"analyze_output_quality": {"output_text": "t", "output_type": "plan"},
+                 "count_sections": {"output_text": "t"}, "inexistente": {}}
+    def args_for(i):                       # bad[i]: argumentos incompletos => la herramienta lanza una excepcion
+        nm = names[i]
+        return {} if (bad[i] and nm != "inexistente") else good_args[nm]
     limit = 8 if mx is None else mx          # 8 = valor por defecto de max_iterations
     def fn(n):
         if n <= k:
-            nm = names[n - 1]
-            return AIMessage(content="", tool_calls=[{"name": nm, "args": args_for[nm], "id": "i%d" % n}])
+            return AIMessage(content="", tool_calls=[{"name": names[n - 1], "args": args_for(n - 1), "id": "i%d" % n}])
         return AIMessage(content="fin")
     inp = {"messages": list(hist), "x": 1}
     with chain(fn) as ch:
@@ -142,11 +151,14 @@ def test_p7_bucle_de_herramientas_acotado_y_con_contrato(k, mx, names, hist):
         assert seen["messages"][:len(hist)] == hist, "se perdio el historial"
         tms = [m for m in seen["messages"][len(hist):] if isinstance(m, ToolMessage)]
         assert len(tms) == n
-        for m, nm in zip(tms, names):
+        for i, m in enumerate(tms):
+            nm = names[i]
             if nm == "inexistente":
                 assert "not available" in m.content and "validator" in m.content
+            elif bad[i]:
+                assert m.content.startswith("Tool '%s' failed" % nm)   # el error de la herramienta no debe romper el bucle
             else:
-                assert m.content == str(V.TOOL_MAP[nm].invoke(args_for[nm]))
+                assert m.content == str(V.TOOL_MAP[nm].invoke(good_args[nm]))
 
 
 @given(notes=st.dictionaries(st.sampled_from(TASKS), st.text(max_size=6), max_size=3), failed=subset_st,
@@ -187,11 +199,41 @@ def test_p9_contrato_de_entradas_del_llm_y_payload_de_send():
         assert all(s.arg["context"] == "" and s.arg["sources"] == [] for s in V.route_tasks_validator(no_ctx))
 
 
+@example(failed=["explain"], detected=["explain"], counts={}, mx=0)
 @given(failed=st.lists(st.sampled_from(TASKS), max_size=6), detected=st.lists(st.sampled_from(TASKS), unique=True),
-       counts=counts_st, mx=st.integers(1, 4))
+       counts=counts_st, mx=st.integers(0, 4))
 def test_p10_decide_status_coincide_con_el_oraculo(failed, detected, counts, mx):
     status, retry = V.decide_status(failed, detected, counts, mx)
     in_scope = [t for t in dict.fromkeys(failed) if t in detected]
     exp = [t for t in in_scope if counts.get(t, 0) < mx]
     assert retry == exp
     assert status == ("ok" if not in_scope else "retry" if exp else "forced_ok")
+
+
+@example(status="ok", names=["banana", "explain", "Plannify", "explain"])
+@given(status=st.sampled_from(["ok", "retry", "forced_ok"]),
+       names=st.lists(st.one_of(st.sampled_from(TASKS), st.text(max_size=6)), max_size=6))
+def test_p11_el_parser_conserva_exactamente_las_tareas_validas(status, names):
+    raw = json.dumps({"validation_status": status, "validation_notes": {}, "failed_tasks": names})
+    r = V._parse_validator_result(raw)
+    assert r["validation_status"] == status
+    assert r["failed_tasks"] == [t for t in dict.fromkeys(names) if t in TASKS]
+
+
+@example(mxd=(2, {"explain": 0}), failed=["explain"], detected=["explain"])    # contador == tope: no se reintenta
+@example(mxd=(2, {"explain": -1}), failed=["explain"], detected=["explain"])   # contador < tope: se reintenta
+@example(mxd=(2, {"explain": 1}), failed=["explain"], detected=["explain"])    # contador > tope: no se reintenta
+@example(mxd=(0, {}), failed=["explain"], detected=["explain"])                # tope 0 y sin contador: no se reintenta
+@given(mxd=st.tuples(st.integers(0, 4), st.dictionaries(st.sampled_from(TASKS), st.integers(-2, 2))),
+       failed=st.lists(st.sampled_from(TASKS), min_size=1, max_size=4), detected=detected_st)
+def test_p12_frontera_del_tope_de_reintentos_en_el_router(mxd, failed, detected):
+    mx, deltas = mxd
+    counts = {t: max(0, mx + d) for t, d in deltas.items()}      # contadores justo en, antes y despues del tope
+    state = base_state(validation_status="retry", failed_tasks=failed, retry_counts=counts, detected_tasks=detected)
+    with max_retries(mx):
+        out = V.route_tasks_validator(state)
+    exp = _expected_retry(failed, detected, counts, mx)
+    if not exp:
+        assert out == "finalizer"
+    else:
+        assert [s.node for s in out] == exp
